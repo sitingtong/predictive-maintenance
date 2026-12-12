@@ -1,0 +1,772 @@
+---
+title: "Predictive Maintenance: Machine Failure Classification"
+author: "SITING TONG"
+output: pdf_document
+---
+
+## 1. Reproducibility statement
+
+Rows used to fit the final model: 1,500 (120 events, 1,380 non-events).
+
+Seed: 3100 for model development and LASSO screening; 3101 for outer folds and 3102--3106 for inner folds.
+
+Tuning: Cutoffs from 0.01 to 0.99 in increments of 0.01 were compared using stratified five-fold cross-validation. The final cutoff was 0.07. Predictor selection used an adjusted VIF threshold of 5 and a p-value threshold of 0.05. Nested validation used five outer and five inner folds. The alternative LASSO procedure used alpha = 1, standardization and stratified five-fold cross-validation to select the minimum-deviance penalty (0.003760068 on the full training data).
+
+Predictors in the final model: 10.
+
+```{r setup, message=FALSE}
+library(tidyverse)
+library(knitr)
+
+seed <- 3100
+
+train_path <- Sys.getenv("AR3_TRAIN", unset = "data/train.csv")
+test_path <- Sys.getenv("AR3_TEST", unset = "data/test.csv")
+if (!file.exists(train_path) || !file.exists(test_path)) {
+  stop("Place your authorized course files in data/ as train.csv and test.csv (see data/README.md).")
+}
+train <- read.csv(train_path, stringsAsFactors = TRUE)
+test <- read.csv(test_path, stringsAsFactors = TRUE)
+
+balanced_accuracy <- function(actual, predicted) {
+  (mean(predicted[actual == 1] == 1) +
+   mean(predicted[actual == 0] == 0)) / 2
+}
+```
+
+## 2. Preparing the predictors
+
+Each row represents one reading from a machining center. The outcome, `y`, indicates whether the machine had an unplanned failure within 30 days of the reading. I examined the outcome distribution, missing values and predictor types before fitting any models. I excluded `obs_id` because it is a row number rather than a predictor.
+
+```{r look}
+predictors <- train |> select(-obs_id, -y)
+
+kable(data.frame(
+  Rows = nrow(train),
+  Predictors = ncol(predictors),
+  Numerical = sum(sapply(predictors, is.numeric)),
+  Categorical = sum(sapply(predictors, is.factor)),
+  Missing = sum(is.na(train))
+))
+
+table(train$y)
+```
+
+The training data contained 32 numerical and three categorical predictors, with no missing values. Only 120 of the 1,500 readings (8%) were followed by a failure. This imbalance is important when evaluating the plain model.
+
+### Numerical predictors
+
+I checked the range, median and skewness of each numerical predictor to identify unusual distributions and possible transformations.
+
+```{r numerical-summary}
+skewness <- function(x) {
+  mean((x - mean(x))^3) / mean((x - mean(x))^2)^(3/2)
+}
+
+numeric_summary <- predictors |>
+  select(where(is.numeric)) |>
+  pivot_longer(everything(), names_to = "predictor",
+               values_to = "value") |>
+  group_by(predictor) |>
+  summarise(minimum = min(value), median = median(value),
+            maximum = max(value), skewness = skewness(value),
+            .groups = "drop") |>
+  arrange(desc(abs(skewness)))
+
+kable(numeric_summary, digits = 3,
+      col.names = c("Predictor", "Minimum", "Median",
+                    "Maximum", "Skewness"), longtable = TRUE)
+```
+
+Two predictors stood out. Oil particle concentration (`particles_per_ml`) and previous downtime (`downtime_min_year`) were strongly right-skewed, with skewness values of 14.81 and 6.81, respectively. The other 30 numerical predictors had absolute skewness below 0.14. I examined log transformations for the two strongly skewed predictors and initially kept the other predictors on their original scales.
+
+```{r predictor-distributions, fig.width=6.5, fig.height=4.3}
+train |>
+  select(particles_per_ml, downtime_min_year) |>
+  pivot_longer(everything(), names_to = "predictor",
+               values_to = "value") |>
+  mutate(Original = value, Log = log(value)) |>
+  pivot_longer(c(Original, Log), names_to = "scale",
+               values_to = "reading") |>
+  mutate(scale = factor(scale, levels = c("Original", "Log")),
+         predictor = recode(predictor,
+           particles_per_ml = "Oil particles (per mL)",
+           downtime_min_year = "Past-year downtime (minutes)")) |>
+  ggplot(aes(x = reading)) +
+  geom_histogram(bins = 30, fill = "steelblue", colour = "white") +
+  facet_wrap(vars(predictor, scale), scales = "free", ncol = 2) +
+  labs(x = "Predictor value", y = "Count") +
+  theme_minimal()
+
+sapply(train[c("particles_per_ml", "downtime_min_year")],
+       function(x) skewness(log(x)))
+```
+
+The log transformations reduced skewness to -0.08 and 0.07, respectively. Logistic regression does not require normally distributed predictors. However, a log transformation may better represent how changes in these measurements relate to the log-odds of failure. I tested whether these changes improved predictions in Section 4.
+
+### Categorical predictors
+
+```{r categorical-summary}
+category_summary <- predictors |>
+  select(where(is.factor)) |>
+  mutate(across(everything(), as.character)) |>
+  pivot_longer(everything(), names_to = "predictor",
+               values_to = "level") |>
+  count(predictor, level) |>
+  group_by(predictor) |>
+  mutate(proportion = n / sum(n)) |>
+  ungroup()
+
+kable(category_summary, digits = 3)
+```
+
+All levels of the three categorical predictors were represented in the training data. The smallest category was the West plant region, with 157 readings. I retained the original categories as factors so that the model could estimate differences relative to a reference level.
+
+### Preparing the data
+
+```{r prepare}
+prepare <- function(d) {
+  stopifnot(
+    all(d$particles_per_ml > 0),
+    all(d$downtime_min_year > 0)
+  )
+
+  d |>
+    # Reduce the strong right skew in particle concentration.
+    mutate(particles_per_ml = log(particles_per_ml)) |>
+    # Reduce the strong right skew in past-year downtime.
+    mutate(downtime_min_year = log(downtime_min_year))
+}
+
+train_ready <- prepare(train) |> select(-obs_id)
+test_ready <- prepare(test)
+```
+
+I used the same function for training and test data to ensure that both received identical transformations. The original training data were retained for the baseline comparison.
+
+## 3. The plain model
+
+I began with a logistic regression using all 35 predictors on their original scales. I used a cutoff of 0.5 and evaluated its predictions through stratified five-fold cross-validation. Each reading was predicted by a model fitted without that reading, and each fold contained the same proportion of failures.
+
+```{r plain-model}
+plain_fit <- glm(y ~ ., family = binomial,
+                 data = select(train, -obs_id))
+
+set.seed(seed)
+fold_id <- integer(nrow(train))
+for (class in c(0, 1)) {
+  rows <- which(train$y == class)
+  fold_id[rows] <- sample(rep(1:5, length.out = length(rows)))
+}
+
+cv_prob <- numeric(nrow(train))
+for (k in 1:5) {
+  cv_train <- train[fold_id != k, ]
+  cv_test <- train[fold_id == k, ]
+  cv_fit <- glm(y ~ ., family = binomial,
+                data = select(cv_train, -obs_id))
+  cv_prob[fold_id == k] <- predict(cv_fit, newdata = cv_test,
+                                  type = "response")
+}
+
+plain_pred <- ifelse(cv_prob > 0.5, 1, 0)
+kable(table(Actual = train$y, Predicted = plain_pred))
+```
+
+```{r plain-performance}
+model_performance <- function(model, prob, cutoff) {
+  predicted <- ifelse(prob > cutoff, 1, 0)
+  data.frame(
+    model = model, cutoff = cutoff,
+    sensitivity = mean(predicted[train$y == 1] == 1),
+    specificity = mean(predicted[train$y == 0] == 0),
+    balanced_accuracy = balanced_accuracy(train$y, predicted)
+  )
+}
+
+mean(plain_pred == train$y)
+kable(model_performance("M0", cv_prob, 0.5), digits = 3)
+```
+
+The plain model achieved an overall accuracy of 92.3%. However, predicting no failure for every reading would already achieve 92.0% accuracy. The plain model correctly identified only 15 of the 120 failures (sensitivity = 12.5%). Although its specificity was 99.2%, its balanced accuracy was only 0.559. Its AR3-Test balanced accuracy was 0.588.
+
+Because balanced accuracy weights sensitivity and specificity equally, overall accuracy alone gave a misleading impression of the model's performance. I considered lowering the cutoff to identify more failures, then evaluated whether predictor transformations and selection could improve predictive performance further.
+
+The plain model also produced a warning that some fitted probabilities were numerically close to zero or one. This suggested that some readings received extreme probability estimates. I therefore examined alternative model specifications in Section 4.
+
+
+## 4. Improving the model
+
+I used the same five stratified folds to compare the following changes. Predictor selection was repeated within each training fold. I selected the cutoffs using the resulting out-of-fold probabilities. These scores therefore guided model development rather than providing an independent evaluation of the tuned models.
+
+### Classification cutoff (M1)
+
+The plain model missed most failures. Since balanced accuracy gives equal weight to sensitivity and specificity, I compared cutoffs from 0.01 to 0.99 in increments of 0.01 instead of using 0.5 by default.
+
+```{r cutoff-selection}
+cutoffs <- seq(0.01, 0.99, by = 0.01)
+
+cutoff_scores <- function(actual, prob) {
+  sapply(cutoffs, function(c) {
+    balanced_accuracy(actual, ifelse(prob > c, 1, 0))
+  })
+}
+
+scores <- cutoff_scores(train$y, cv_prob)
+best_cutoff <- cutoffs[which.max(scores)]
+
+```
+
+Lowering the cutoff to 0.09 increased sensitivity from 12.5% to 63.3% and reduced specificity from 99.2% to 78.5%. Balanced accuracy increased from 0.559 to 0.709. This improvement came from changing the classification rule without changing the fitted logistic regression.
+
+### Log transformations (M2)
+
+Changing the cutoff improved the balance between the two types of errors but did not change the estimated probabilities. I next evaluated whether the two log transformations identified in Section 2 could improve the model itself.
+
+```{r transformed-cv}
+fit_full <- function(d) {
+  glm(y ~ ., family = binomial, data = d)
+}
+
+cv_predictions <- function(d, folds, fit_model) {
+  prob <- numeric(nrow(d))
+
+  for (k in sort(unique(folds))) {
+    fit <- fit_model(d[folds != k, , drop = FALSE])
+
+    prob[folds == k] <- predict(
+      fit,
+      newdata = d[folds == k, , drop = FALSE],
+      type = "response"
+    )
+  }
+
+  prob
+}
+
+fit_log <- fit_full(train_ready)
+
+cv_prob_log <- cv_predictions(
+  train_ready, fold_id, fit_full
+)
+
+scores_log <- cutoff_scores(train$y, cv_prob_log)
+best_cutoff_log <- cutoffs[which.max(scores_log)]
+
+```
+
+With the two log transformations, balanced accuracy increased to 0.795 at a cutoff of 0.05. Sensitivity rose to 83.3%, while specificity was 75.6%. The improvement over M1 supported retaining these transformations.
+
+### Backward elimination (M3)
+
+The transformed model still included all 35 predictors. Some predictors might contribute little information once the others were held fixed. I therefore removed the term with the largest p-value and refitted the model until every remaining term had a p-value below 0.05. For categorical predictors, I used the smallest p-value among their coefficients so that a predictor remained if at least one of its levels was significant.
+
+```{r backward-elimination}
+# Treat each categorical predictor as one term.
+# Keep it if at least one level is significant.
+
+term_pvalues <- function(fit) {
+  terms_used <- attr(terms(fit), "term.labels")
+  mm <- model.matrix(fit)
+  p <- coef(summary(fit))[, 4]
+
+  result <- sapply(seq_along(terms_used), function(i) {
+    cols <- colnames(mm)[attr(mm, "assign") == i]
+    min(p[cols])
+  })
+
+  setNames(result, terms_used)
+}
+
+backward_elimination <- function(d) {
+  fit <- fit_full(d)
+
+  repeat {
+    p <- term_pvalues(fit)
+
+    if (length(p) == 0) break
+
+    stopifnot(all(is.finite(p)))
+
+    if (all(p < 0.05)) break
+
+    remaining <- setdiff(names(p), names(which.max(p)))
+
+    f <- if (length(remaining)) {
+      reformulate(remaining, response = "y")
+    } else {
+      y ~ 1
+    }
+
+    fit <- glm(f, family = binomial, data = d)
+  }
+
+  fit
+}
+
+fit_reduced <- backward_elimination(train_ready)
+
+cv_prob_reduced <- cv_predictions(
+  train_ready, fold_id, backward_elimination
+)
+
+scores_reduced <- cutoff_scores(train$y, cv_prob_reduced)
+best_cutoff_reduced <- cutoffs[which.max(scores_reduced)]
+
+length(attr(terms(fit_reduced), "term.labels"))
+
+```
+
+Backward elimination reduced the model fitted to all 1,500 readings from 35 to 13 predictors. With predictor selection repeated within each fold, balanced accuracy increased to 0.816. I next examined whether the remaining predictors had substantial multicollinearity.
+
+### Multicollinearity (M4)
+
+I calculated variance inflation factors (VIFs) for the full transformed model and the reduced model. For categorical predictors, I used GVIF raised to the power of one divided by the term's degrees of freedom. This equals the ordinary VIF for a one-degree-of-freedom term. I used 5 as a diagnostic threshold.
+
+```{r vif-diagnostics}
+vif_table <- function(fit) {
+  v <- car::vif(fit)
+
+  if (is.matrix(v)) {
+    data.frame(
+      predictor = rownames(v),
+      adjusted_VIF = v[, "GVIF^(1/(2*Df))"]^2
+    )
+  } else {
+    data.frame(
+      predictor = names(v),
+      adjusted_VIF = as.numeric(v)
+    )
+  }
+}
+
+vif_full <- vif_table(fit_log)
+vif_reduced <- vif_table(fit_reduced)
+
+kable(
+  vif_reduced |>
+    filter(adjusted_VIF > 5),
+  digits = 2,
+  row.names = FALSE
+)
+```
+
+```{r vif-plot, fig.width=6.5, fig.height=3.2}
+vif_full |>
+  filter(adjusted_VIF > 5) |>
+  ggplot(aes(x = adjusted_VIF,
+             y = reorder(predictor, adjusted_VIF))) +
+  geom_col(fill = "steelblue") +
+  geom_vline(xintercept = 5, linetype = "dashed") +
+  labs(x = "Adjusted VIF", y = NULL,
+       title = "High VIFs in the full transformed model") +
+  theme_minimal()
+```
+
+Six predictors had VIFs above 10 in M2. Backward elimination reduced much of this multicollinearity. However, coolant flow and pump speed still had VIFs of 16.10 and 16.00 in M3. I therefore tested removing the predictor with the highest VIF above 5. I recalculated the VIFs after each removal and then applied backward elimination to the remaining predictors.
+
+```{r vif-selection}
+# Remove the term with the highest adjusted VIF,
+# then recalculate VIFs before the next removal.
+
+fit_vif <- function(d) {
+  remaining <- setdiff(names(d), "y")
+
+  repeat {
+    if (length(remaining) <= 1) break
+
+    fit <- glm(
+      reformulate(remaining, response = "y"),
+      family = binomial, data = d
+    )
+
+    v <- vif_table(fit)
+
+    if (max(v$adjusted_VIF) <= 5) break
+
+    remaining <- setdiff(
+      remaining,
+      v$predictor[which.max(v$adjusted_VIF)]
+    )
+  }
+
+  backward_elimination(d |> select(y, all_of(remaining)))
+}
+
+fit_m4 <- fit_vif(train_ready)
+
+cv_prob_m4 <- cv_predictions(
+  train_ready, fold_id, fit_vif
+)
+
+scores_m4 <- cutoff_scores(train$y, cv_prob_m4)
+best_cutoff_m4 <- cutoffs[which.max(scores_m4)]
+
+length(attr(terms(fit_m4), "term.labels"))
+max(vif_table(fit_m4)$adjusted_VIF)
+
+```
+
+M4 retained 10 predictors, and its highest adjusted VIF was 1.17. Its balanced accuracy of 0.817 was nearly identical to that of M3. Although reducing VIF did not noticeably improve predictive performance, it produced a smaller model with less multicollinearity.
+
+### LASSO-assisted selection (M5)
+
+As an alternative to VIF-based selection, I used LASSO to screen predictors. LASSO penalizes the absolute values of coefficients and can shrink some coefficients to zero. I selected the penalty that minimized binomial deviance through stratified five-fold cross-validation, with standardization enabled. If any dummy coefficient was nonzero, I retained the entire categorical predictor. I then fitted an ordinary logistic regression and applied backward elimination.
+
+```{r lasso-selection, message=FALSE}
+make_folds <- function(y, k, random_seed) {
+  set.seed(random_seed)
+  folds <- integer(length(y))
+
+  for (class in c(0, 1)) {
+    rows <- which(y == class)
+
+    folds[rows] <- sample(
+      rep(seq_len(k), length.out = length(rows))
+    )
+  }
+
+  folds
+}
+
+lasso_selection <- function(d) {
+  tt <- terms(y ~ ., data = d)
+  mm <- model.matrix(tt, data = d)
+
+  x <- mm[, -1, drop = FALSE]
+  term_index <- attr(mm, "assign")[-1]
+  term_names <- attr(tt, "term.labels")
+
+  inner_fold <- make_folds(d$y, 5, seed)
+
+  lasso <- glmnet::cv.glmnet(
+    x, d$y,
+    family = "binomial",
+    alpha = 1,
+    foldid = inner_fold,
+    type.measure = "deviance",
+    standardize = TRUE
+  )
+
+  b <- as.matrix(coef(lasso, s = "lambda.min"))
+  active <- which(b[-1, 1] != 0)
+  selected <- unique(term_names[term_index[active]])
+
+  list(selected = selected, lambda = lasso$lambda.min)
+}
+
+fit_lasso <- function(d) {
+  selected <- lasso_selection(d)$selected
+
+  backward_elimination(
+    d |> select(y, all_of(selected))
+  )
+}
+
+lasso_screen <- lasso_selection(train_ready)
+
+length(lasso_screen$selected)
+lasso_screen$lambda
+
+fit_m5 <- fit_lasso(train_ready)
+
+cv_prob_m5 <- cv_predictions(
+  train_ready, fold_id, fit_lasso
+)
+
+scores_m5 <- cutoff_scores(train$y, cv_prob_m5)
+best_cutoff_m5 <- cutoffs[which.max(scores_m5)]
+
+length(attr(terms(fit_m5), "term.labels"))
+max(vif_table(fit_m5)$adjusted_VIF)
+
+```
+
+LASSO initially retained 21 of the 35 predictors. Backward elimination further reduced the full-data fit to 11 predictors. M5 had a maximum adjusted VIF of 1.19 and a balanced accuracy of 0.811. It provided another way to reduce multicollinearity while maintaining similar predictive performance.
+
+### Comparison of the candidate models
+
+```{r model-comparison}
+comparison <- bind_rows(
+  model_performance("M0", cv_prob, 0.5),
+  model_performance("M1", cv_prob, best_cutoff),
+  model_performance("M2", cv_prob_log, best_cutoff_log),
+  model_performance("M3", cv_prob_reduced,
+                    best_cutoff_reduced),
+  model_performance("M4", cv_prob_m4,
+                    best_cutoff_m4),
+  model_performance("M5", cv_prob_m5,
+                    best_cutoff_m5)
+)
+
+# Observed scores from the six AR3-Test submissions.
+comparison$practice_BA <- c(
+  0.588, 0.710, 0.787, 0.781, 0.777, 0.789
+)
+
+kable(
+  comparison, digits = 3,
+  col.names = c("Model", "Cutoff", "Sensitivity",
+                "Specificity", "CV BA", "Practice BA")
+)
+
+candidate_fits <- list(
+  M3 = fit_reduced,
+  M4 = fit_m4,
+  M5 = fit_m5
+)
+
+model_diagnostics <- data.frame(
+  Model = names(candidate_fits),
+  Predictors = sapply(candidate_fits, function(f) {
+    length(attr(terms(f), "term.labels"))
+  }),
+  Max_VIF = sapply(candidate_fits, function(f) {
+    max(vif_table(f)$adjusted_VIF)
+  }),
+  AIC = sapply(candidate_fits, AIC)
+)
+
+kable(model_diagnostics, digits = 3, row.names = FALSE)
+```
+
+```{r cutoff-comparison, fig.width=6.5, fig.height=3.8}
+tibble(
+  cutoff = cutoffs,
+  M1 = scores,
+  M2 = scores_log,
+  M3 = scores_reduced,
+  M4 = scores_m4,
+  M5 = scores_m5
+) |>
+  pivot_longer(-cutoff,
+               names_to = "Model", values_to = "BA") |>
+  ggplot(aes(x = cutoff, y = BA, colour = Model)) +
+  geom_line() +
+  labs(x = "Classification cutoff",
+       y = "Cross-validated balanced accuracy") +
+  theme_minimal()
+```
+
+The largest improvements came from changing the classification cutoff and transforming the two skewed predictors. The three predictor selection methods produced similar cross-validation scores. M4 and M5 had much lower VIFs than M3, while M3 had the lowest AIC among these three models. Although M5 achieved the highest practice score, the differences among the reduced models were small relative to the uncertainty of the practice scores. I therefore used nested cross-validation to evaluate the candidate procedures with cutoff selection included.
+
+## 5. The final model
+
+### Validation of the candidate procedures
+
+The previous cross-validation scores were calculated using the same predictions that guided cutoff selection. They may therefore overestimate predictive performance. To evaluate each candidate procedure, I used nested cross-validation.
+
+I divided the training data into five stratified outer folds. Within each outer training set, I used five inner folds to select the classification cutoff. Predictor selection was repeated within each inner training fold. I then refitted the procedure to the entire outer training set and applied the selected cutoff to the held-out outer fold. This ensured that the outcomes in the outer test fold were not used for predictor or cutoff selection.
+
+```{r nested-validation}
+outer_fold <- make_folds(train_ready$y, 5, seed + 1)
+
+candidates <- list(
+  M3 = backward_elimination,
+  M4 = fit_vif,
+  M5 = fit_lasso
+)
+
+# Select predictors and tune the cutoff within
+# each outer training set, then evaluate on
+# the held-out outer fold.
+
+nested_cv <- function(d, fit_model) {
+  pred <- integer(nrow(d))
+  chosen_cutoffs <- numeric(5)
+
+  for (k in 1:5) {
+    outer_train <- d[outer_fold != k, , drop = FALSE]
+    outer_test <- d[outer_fold == k, , drop = FALSE]
+
+    inner_fold <- make_folds(
+      outer_train$y, 5, seed + k + 1
+    )
+
+    inner_prob <- cv_predictions(
+      outer_train, inner_fold, fit_model
+    )
+
+    inner_scores <- cutoff_scores(
+      outer_train$y, inner_prob
+    )
+
+    chosen_cutoffs[k] <- cutoffs[which.max(inner_scores)]
+
+    fit <- fit_model(outer_train)
+
+    outer_prob <- predict(
+      fit, newdata = outer_test, type = "response"
+    )
+
+    pred[outer_fold == k] <- ifelse(
+      outer_prob > chosen_cutoffs[k], 1, 0
+    )
+  }
+
+  list(pred = pred, cutoffs = chosen_cutoffs)
+}
+
+nested_results <- lapply(candidates, function(f) {
+  nested_cv(train_ready, f)
+})
+
+nested_summary <- bind_rows(
+  lapply(names(nested_results), function(m) {
+    r <- nested_results[[m]]
+
+    data.frame(
+      Model = m,
+      Sensitivity = mean(r$pred[train$y == 1] == 1),
+      Specificity = mean(r$pred[train$y == 0] == 0),
+      BA = balanced_accuracy(train$y, r$pred)
+    )
+  })
+)
+
+kable(nested_summary, digits = 3)
+
+kable(
+  do.call(rbind, lapply(nested_results, function(r) {
+    r$cutoffs
+  })),
+  digits = 2,
+  col.names = paste("Fold", 1:5)
+)
+
+```
+
+### Model selection
+
+The three reduced models achieved similar balanced accuracies under nested cross-validation, ranging from 0.801 to 0.805. I selected M4 because it achieved comparable predictive performance with the fewest predictors. Its maximum adjusted VIF was 1.17, compared with 16.10 for M3. Although M5 achieved a higher practice score, the difference was small relative to the uncertainty of the practice scores. M4 therefore offered a reasonable balance between predictive performance, model simplicity and multicollinearity.
+
+```{r final-model}
+final_fit <- fit_m4
+cutoff <- best_cutoff_m4
+
+cutoff
+length(attr(terms(final_fit), "term.labels"))
+
+coef_table <- as.data.frame(coef(summary(final_fit)))
+
+coef_table[, 4] <- format.pval(
+  coef_table[, 4], digits = 3, eps = 1e-16
+)
+
+kable(coef_table, digits = 5)
+
+stopifnot(
+  inherits(final_fit, "glm"),
+  final_fit$family$family == "binomial",
+  final_fit$converged,
+  all(term_pvalues(final_fit) < 0.05)
+)
+```
+
+All 10 retained predictor terms met the significance requirement. For `model_series` and `plant_region`, at least one category differed significantly from its reference category. However, because the same training data were used to select predictors and estimate their coefficients, the resulting p-values may overstate the strength of the evidence.
+
+I used a final cutoff of 0.07 because it maximized balanced accuracy using the out-of-fold probabilities from M4 on the full training dataset.
+
+### Predictive performance
+
+```{r final-performance}
+final_cv_pred <- nested_results$M4$pred
+
+kable(table(
+  Actual = train$y,
+  Predicted = final_cv_pred
+))
+
+kable(
+  nested_summary |>
+    filter(Model == "M4"),
+  digits = 3
+)
+```
+
+Under nested cross-validation, the selected procedure achieved a balanced accuracy of 0.805. It correctly identified 95 of the 120 failures and 1,130 of the 1,380 non-failures. Its sensitivity was 79.2%, and its specificity was 81.9%.
+
+Compared with the plain model, the final procedure identified substantially more failures at the cost of more false alarms. This trade-off is appropriate for balanced accuracy because the metric weights the two classes equally.
+
+The nested cross-validation repeated predictor selection and cutoff tuning without using the outer test outcomes. However, I also used these results to choose among the three candidate procedures, and the transformations were identified from the full training dataset. The reported performance may therefore still be somewhat optimistic.
+
+### Interpretation of coefficients
+
+The predictors are measured on different scales, so comparing raw coefficients can be misleading. I interpreted three large estimated effects using interquartile changes for numerical predictors and a reference-category comparison for plant region.
+
+```{r odds-ratios}
+b <- coef(final_fit)
+
+particle_q <- quantile(
+  train$particles_per_ml, c(0.25, 0.75)
+)
+
+downtime_q <- quantile(
+  train$downtime_min_year, c(0.25, 0.75)
+)
+
+particle_or <- exp(
+  b["particles_per_ml"] *
+    log(particle_q[2] / particle_q[1])
+)
+
+downtime_or <- exp(
+  b["downtime_min_year"] *
+    log(downtime_q[2] / downtime_q[1])
+)
+
+region_or <- exp(b["plant_regionWest"])
+
+kable(data.frame(
+  Predictor = c("Oil particles", "Plant region",
+                "Previous downtime"),
+  Comparison = c("25th to 75th percentile",
+                 "West vs. East",
+                 "25th to 75th percentile"),
+  Odds_ratio = c(particle_or, region_or, downtime_or)
+), digits = 2, row.names = FALSE)
+```
+
+**Oil particle concentration.** An increase from 27.93 to 429.43 particles per mL, corresponding to the 25th and 75th percentiles, was associated with approximately 11.24 times the odds of failure, holding the other predictors fixed.
+
+**Plant region.** A machine reading from the West region had approximately 0.29 times the estimated odds of failure compared with a reading from the East region. This corresponds to about 71% lower odds, holding the other predictors fixed.
+
+**Previous downtime.** An increase from 51.94 to 388.03 minutes of unplanned downtime over the past 12 months was associated with approximately 2.63 times the odds of failure, holding the other predictors fixed.
+
+Holding the other predictors fixed means comparing readings with the same values for all other variables in the final model. These estimates describe conditional associations rather than causal effects. They should also be interpreted cautiously because the predictors were selected using the same training data.
+
+
+## 6. Predictions
+
+I used the final logistic regression fitted to all 1,500 training observations to estimate failure probabilities for the AR3-Final test data. I applied the same predictor transformations and classified each reading using the selected cutoff of 0.07.
+
+```{r final-predictions}
+# Predict the AR3-Final readings using the final model.
+prob <- predict(final_fit, newdata = test_ready,
+                type = "response")
+pred <- ifelse(prob > cutoff, 1, 0)
+
+submission <- data.frame(id = test$id, y = pred)
+
+# Check that every test reading has one valid prediction.
+stopifnot(
+  identical(names(submission), c("id", "y")),
+  nrow(submission) == 6000,
+  nrow(submission) == nrow(test),
+  identical(submission$id, test$id),
+  !anyDuplicated(submission$id),
+  !anyNA(submission),
+  all(submission$y %in% c(0, 1))
+)
+
+kable(table(Predicted = submission$y))
+
+dir.create("outputs", showWarnings = FALSE)
+write.csv(submission, "outputs/submission.csv",
+          row.names = FALSE)
+```
+
+
+## 7. Generative AI disclosure
+
+I used ChatGPT to assist with developing and debugging R code. I ran the analysis in RStudio using my assigned training file and reviewed the resulting outputs.

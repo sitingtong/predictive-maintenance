@@ -1,0 +1,4 @@
+model,procedure,full_data_predictor_terms,full_data_max_adjusted_vif,full_data_aic,sensitivity,specificity,balanced_accuracy
+M3,Backward elimination,13,16.102,548.64,0.825,0.776,0.801
+M4,VIF screening + backward elimination,10,1.171,562.096,0.7916666666666666,0.8188405797101449,0.8052536231884058
+M5,LASSO screening + backward elimination,11,1.193,555.07,0.808,0.8,0.804

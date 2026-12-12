@@ -1,0 +1,12 @@
+# Course data and predictions must never be committed.
+/data/*
+!/data/README.md
+/outputs/
+*.csv
+!/results/*.csv
+*.rds
+*.RData
+.Rhistory
+.Rproj.user/
+.DS_Store
+*_files/
