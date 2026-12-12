@@ -2,7 +2,7 @@
 
 An applied statistical learning project exploring how logistic regression can identify machining-center readings associated with an unplanned failure within 30 days. The emphasis is on evaluation under class imbalance, predictor selection, and the trade-off between detecting failures and generating false alarms.
 
-**Project context:** Vanderbilt University, DS 3100 (Fundamentals of Data Science), Fall 2026. Siting Tong. This is a portfolio adaptation of my course analysis, prepared for private archival use. Keep this repository private until the assignment has closed and the instructor has confirmed what may be shared publicly.
+**Project context:** Vanderbilt University, DS 3100 (Fundamentals of Data Science), Fall 2026. Siting Tong. 
 
 ## Results at a glance
 
@@ -67,4 +67,4 @@ The R script is extracted from the original analysis, with local input paths and
 
 ## Credits and disclosure
 
-Individual course analysis by Siting Tong, based on the DS 3100 assignment and report scaffold provided by the instructors. ChatGPT assisted with R code development and debugging in the original project and with subsequent repository organization, documentation, and aggregate visualizations. No instructor template, raw data, row-level predictions, or course credentials are separately distributed. No open-source license is asserted for course-derived material; public release requires permission.
+Individual course analysis by Siting Tong, based on the DS 3100 assignment and report scaffold provided by the instructors. 
